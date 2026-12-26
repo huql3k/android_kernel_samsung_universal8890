@@ -1,0 +1,381 @@
+name: Build herolte Kernel (LineageOS 20.0 / 3.18.140 + BakaSU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel repository (owner/repo)"
+        required: true
+        default: "8890q/android_kernel_samsung_universal8890"
+      kernel_branch:
+        description: "Kernel branch (lineage-20.0 = 3.18.140)"
+        required: true
+        default: "lineage-20.0"
+      bakasu_ref:
+        description: "BakaSU commit SHA or tag"
+        required: true
+        default: "ee6f4c6d95aceb355856382e933b796e32df47d1"
+      defconfig:
+        description: "Defconfig name"
+        required: true
+        default: "exynos8890-herolte_defconfig"
+      ksu_debug:
+        description: "Enable CONFIG_KSU_DEBUG"
+        type: boolean
+        required: false
+        default: false
+      zip_name:
+        description: "Output AnyKernel3 zip name (without .zip)"
+        required: true
+        default: "Lineage20_BakaSU_herolte"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git \
+            libelf-dev libncurses5-dev libssl-dev \
+            python-is-python3 python3 unzip zip zlib1g-dev
+
+      - name: Download GCC 4.9 aarch64 toolchain
+        run: |
+          mkdir -p "$HOME/toolchain"
+          git clone --depth=1 \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            -b android-9.0.0_r61 \
+            "$HOME/toolchain/aarch64-linux-android-4.9"
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 \
+            -b "${{ inputs.kernel_branch }}" \
+            "https://github.com/${{ inputs.kernel_repo }}.git" \
+            "$HOME/kernel"
+          cd "$HOME/kernel"
+          head -n 5 Makefile
+          git log -1 --oneline
+
+      - name: Integrate BakaSU (Non-GKI Manual Hook)
+        env:
+          BAKASU_REF: ${{ inputs.bakasu_ref }}
+        run: |
+          cd "$HOME/kernel"
+
+          # Clone full BakaSU git repo (Kbuild requires KernelSU/.git to compute KSU_VERSION)
+          git clone https://github.com/Baka-SU/BakaSU.git KernelSU
+          git -C KernelSU checkout "$BAKASU_REF"
+
+          # Symlink drivers/kernelsu -> ../KernelSU/kernel and wire Kbuild/Kconfig
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu$/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q 'kernelsu/' drivers/Makefile || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+
+          # Compatibility tweak for GCC 4.9 binutils (ld 2.25 may not support -z noseparate-code)
+          LD_BIN="$HOME/toolchain/aarch64-linux-android-4.9/bin/aarch64-linux-android-ld"
+          if ! "$LD_BIN" -z noseparate-code -v >/dev/null 2>&1; then
+            echo "Removing unsupported -z noseparate-code from preinit_runner.mk for GCC 4.9 ld"
+            sed -i 's/-z noseparate-code//g' KernelSU/kernel/tools/code_generation/preinit_runner/preinit_runner.mk
+          fi
+
+      - name: Apply BakaSU manual hooks to Linux 3.18.140
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, sys
+
+          kdir = os.path.expanduser("~/kernel")
+
+          def read_file(rel):
+              with open(os.path.join(kdir, rel), "r", encoding="utf-8") as f:
+                  return f.read()
+
+          def write_file(rel, content):
+              with open(os.path.join(kdir, rel), "w", encoding="utf-8") as f:
+                  f.write(content)
+
+          def patch_once(rel, pattern, repl, desc):
+              txt = read_file(rel)
+              new_txt, n = re.subn(pattern, repl, txt, count=1, flags=re.MULTILINE)
+              if n != 1:
+                  raise RuntimeError(f"Failed to patch {rel} ({desc}): matched {n} times")
+              write_file(rel, new_txt)
+              print(f"[OK] {rel}: {desc}")
+
+          # 1. fs/stat.c: ksu_handle_stat, ksu_handle_newfstat_ret, ksu_handle_fstat64_ret
+          stat_decl = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
+              "extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n"
+              "#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)\n"
+              "extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);\n"
+              "#endif\n"
+              "#endif\n\n"
+          )
+          patch_once(
+              "fs/stat.c",
+              r"(^#if !defined\(__ARCH_WANT_STAT64\) \|\| defined\(__ARCH_WANT_SYS_NEWFSTATAT\))",
+              stat_decl + r"\1",
+              "add KSU stat extern declarations",
+          )
+          patch_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE4\(newfstatat,[\s\S]*?)(\n\terror = vfs_fstatat\(dfd, filename, &stat, flag\);)",
+              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\2",
+              "hook newfstatat",
+          )
+          patch_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE2\(newfstat,[\s\S]*?error = cp_new_stat\(&stat, statbuf\);)",
+              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif",
+              "hook newfstat return",
+          )
+          patch_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE2\(fstat64,[\s\S]*?error = cp_new_stat64\(&stat, statbuf\);)",
+              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif",
+              "hook fstat64 return",
+          )
+          patch_once(
+              "fs/stat.c",
+              r"(SYSCALL_DEFINE4\(fstatat64,[\s\S]*?)(\n\terror = vfs_fstatat\(dfd, filename, &stat, flag\);)",
+              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_stat(&dfd, &filename, &flag);\n#endif\2",
+              "hook fstatat64",
+          )
+
+          # 2. fs/open.c: ksu_handle_faccessat
+          open_decl = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+              "\t\t\t\tint *mode, int *flags);\n"
+              "#endif\n\n"
+          )
+          patch_once(
+              "fs/open.c",
+              r"(^SYSCALL_DEFINE3\(faccessat,)",
+              open_decl + r"\1",
+              "add ksu_handle_faccessat extern",
+          )
+          patch_once(
+              "fs/open.c",
+              r"(SYSCALL_DEFINE3\(faccessat,[\s\S]*?)(\n\tif \(mode & ~S_IRWXO\))",
+              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n#endif\2",
+              "hook faccessat",
+          )
+
+          # 3. kernel/reboot.c: ksu_handle_sys_reboot
+          reboot_decl = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+              "#endif\n\n"
+          )
+          patch_once(
+              "kernel/reboot.c",
+              r"(^SYSCALL_DEFINE4\(reboot,)",
+              reboot_decl + r"\1",
+              "add ksu_handle_sys_reboot extern",
+          )
+          patch_once(
+              "kernel/reboot.c",
+              r"(SYSCALL_DEFINE4\(reboot,[\s\S]*?)(\n\t/\* We only trust the superuser with rebooting the system\. \*/)",
+              r"\1\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\2",
+              "hook sys_reboot",
+          )
+
+          # 4. fs/exec.c: ksu_handle_execveat & ksu_handle_post_execveat in do_execve_common (3.18)
+          exec_txt = read_file("fs/exec.c")
+          m_fn = re.search(
+              r"^static int do_execve_common\(struct filename \*filename,[\s\S]*?\n\}",
+              exec_txt,
+              re.MULTILINE,
+          )
+          if not m_fn:
+              raise RuntimeError("Could not find do_execve_common(struct filename *filename, ...) in fs/exec.c")
+
+          fn_body = m_fn.group(0)
+
+          # Pre-exec hook: right after IS_ERR(filename) check if present, else right before unshare_files(&displaced)
+          pre_hook = (
+              "\n#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tif (!IS_ERR_OR_NULL(filename))\n"
+              "\t\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+              "#endif\n"
+          )
+          if re.search(r"if \(IS_ERR\(filename\)\)\n\t\treturn PTR_ERR\(filename\);", fn_body):
+              fn_body, n1 = re.subn(
+                  r"(if \(IS_ERR\(filename\)\)\n\t\treturn PTR_ERR\(filename\);)",
+                  r"\1\n" + pre_hook,
+                  fn_body,
+                  count=1,
+              )
+          else:
+              fn_body, n1 = re.subn(
+                  r"(\n\tretval = unshare_files\(&displaced\);)",
+                  "\n" + pre_hook + r"\1",
+                  fn_body,
+                  count=1,
+              )
+          if n1 != 1:
+              raise RuntimeError("Failed to insert pre-exec hook in do_execve_common")
+
+          # Post-exec hook: run BEFORE putname(filename) (if present) or BEFORE return retval on both success and out_ret paths
+          post_hook = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tif (!IS_ERR_OR_NULL(filename))\n"
+              "\t\tksu_handle_post_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0, &retval);\n"
+              "#endif\n"
+          )
+          # Success path (right before putname(filename) if it precedes put_files_struct, else right before return retval)
+          if re.search(r"\tputname\(filename\);\n\tif \(displaced\)\n\t\tput_files_struct\(displaced\);\n\treturn retval;", fn_body):
+              fn_body, n2 = re.subn(
+                  r"(\tputname\(filename\);\n\tif \(displaced\)\n\t\tput_files_struct\(displaced\);\n\treturn retval;)",
+                  post_hook + r"\1",
+                  fn_body,
+                  count=1,
+              )
+          else:
+              fn_body, n2 = re.subn(
+                  r"(\tif \(displaced\)\n\t\tput_files_struct\(displaced\);\n)(\treturn retval;)",
+                  r"\1" + post_hook + r"\2",
+                  fn_body,
+                  count=1,
+              )
+          if n2 != 1:
+              raise RuntimeError("Failed to insert success-path post-exec hook in do_execve_common")
+
+          # Error/out_ret path
+          fn_body, n3 = re.subn(
+              r"(out_ret:\n)(\tputname\(filename\);|\treturn retval;)",
+              r"\1" + post_hook + r"\2",
+              fn_body,
+              count=1,
+          )
+          if n3 != 1:
+              raise RuntimeError("Failed to insert out_ret post-exec hook in do_execve_common")
+
+          exec_decl = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+              "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
+              "__attribute__((hot))\n"
+              "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,\n"
+              "\t\t\t\tvoid *argv, void *envp, int *flags, int *retval);\n"
+              "#endif\n\n"
+          )
+          new_exec_txt = exec_txt[:m_fn.start()] + exec_decl + fn_body + exec_txt[m_fn.end():]
+          write_file("fs/exec.c", new_exec_txt)
+          print("[OK] fs/exec.c: hooked do_execve_common (pre + post)")
+          PYEOF
+
+          cd "$HOME/kernel"
+          git diff --stat fs/stat.c fs/open.c fs/exec.c kernel/reboot.c
+
+      - name: Configure defconfig for BakaSU (Manual Hook + KALLSYMS_ALL + OVERLAY_FS)
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          KSU_DEBUG: ${{ inputs.ksu_debug }}
+        run: |
+          cd "$HOME/kernel"
+          CFG="arch/arm64/configs/$DEFCONFIG"
+
+          # Remove conflicting lines before appending final values
+          sed -i '/CONFIG_OVERLAY_FS/d;/CONFIG_KALLSYMS/d;/CONFIG_KSU/d' "$CFG"
+
+          cat >> "$CFG" << 'EOF'
+          CONFIG_OVERLAY_FS=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_KSU=y
+          CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
+          # CONFIG_KSU_TRACEPOINT_HOOK is not set
+          # CONFIG_KSU_SUSFS is not set
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+          EOF
+
+          if [ "$KSU_DEBUG" = "true" ]; then
+            echo "CONFIG_KSU_DEBUG=y" >> "$CFG"
+          else
+            echo "# CONFIG_KSU_DEBUG is not set" >> "$CFG"
+          fi
+
+      - name: Build kernel Image with BakaSU
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
+        run: |
+          export CROSS_COMPILE="$HOME/toolchain/aarch64-linux-android-4.9/bin/aarch64-linux-android-"
+          cd "$HOME/kernel"
+          mkdir -p out
+          make O=out "${{ inputs.defconfig }}"
+
+          echo "=== Verified KSU / KALLSYMS / OVERLAY_FS config ==="
+          grep -E 'CONFIG_(KSU|OVERLAY_FS|KALLSYMS)' out/.config
+
+          make O=out -j"$(nproc --all)" Image
+          test -f out/drivers/kernelsu/kernelsu.o
+          ls -lh out/arch/arm64/boot/Image out/drivers/kernelsu/kernelsu.o
+
+      - name: Package AnyKernel3 zip (keeps ROM boot.img DTB)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$HOME/AnyKernel3"
+          rm -rf "$HOME/AnyKernel3/.git" "$HOME/AnyKernel3/README.md" "$HOME/AnyKernel3/LICENSE"
+          cp "$HOME/kernel/out/arch/arm64/boot/Image" "$HOME/AnyKernel3/Image"
+
+          cat > "$HOME/AnyKernel3/anykernel.sh" << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=herolte LineageOS 20.0 (3.18.140) + BakaSU
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=herolte
+          device.name2=heroltexx
+          device.name3=heroltebmc
+          device.name4=herolteskt
+          device.name5=heroltektt
+          device.name6=heroltelgt
+          supported.versions=
+          '; } # end properties
+
+          block=/dev/block/platform/155a0000.ufs/by-name/BOOT;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=0;
+          no_magisk_check=1;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          if [ -f "$home/Image" ]; then
+            cp -f "$home/Image" "$split_img/kernel";
+          else
+            ui_print "! ERROR: Image not found";
+            abort;
+          fi;
+          # Keep existing DTB from LineageOS 20.0 boot.img
+          write_boot;
+          EOF
+
+          chmod 755 "$HOME/AnyKernel3/anykernel.sh"
+          cd "$HOME/AnyKernel3"
+          zip -r9 "$GITHUB_WORKSPACE/${{ inputs.zip_name }}.zip" .
+
+      - name: Upload AnyKernel3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.zip_name }}
+          path: ${{ inputs.zip_name }}.zip
