@@ -354,25 +354,20 @@ jobs:
           device.name5=heroltektt
           device.name6=heroltelgt
           supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
           '; } # end properties
 
-          block=/dev/block/platform/155a0000.ufs/by-name/BOOT;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=0;
-          no_magisk_check=1;
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=0;
+          NO_MAGISK_CHECK=1;
 
           . tools/ak3-core.sh;
 
-          dump_boot;
-          if [ -f "$home/Image" ]; then
-            cp -f "$home/Image" "$split_img/kernel";
-          else
-            ui_print "! ERROR: Image not found";
-            abort;
-          fi;
-          # Keep existing DTB from LineageOS 20.0 boot.img
-          write_boot;
+          split_boot;
+          flash_boot;
           EOF
 
           chmod 755 "$HOME/AnyKernel3/anykernel.sh"
